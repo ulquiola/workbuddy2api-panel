@@ -5,7 +5,7 @@
 <h1 align="center">WorkBuddy2API Panel</h1>
 
 <p align="center">
-  <b>把腾讯 CodeBuddy 账号变成 OpenAI 兼容 API 的多账号网关 · 附 Web 管理面板</b><br>
+  <b>把腾讯 CodeBuddy 账号变成 OpenAI 兼容 API 的多账号网关 · 附 Web 控制台</b><br>
   Web 面板 · OAuth 浏览器登录 · 账号池轮转 · 熔断与冷却 · 会话粘性 · **联网检索** · 定时签到 / 活跃 / 旅行 / 保活 · <b>成长任务一键完成（17/18）</b> · 流式 / 非流式
 </p>
 
@@ -71,6 +71,20 @@ WorkBuddy2API 是一个自托管的 **OpenAI 兼容反向代理网关**，将腾
 | 🏷️ **本地备注名** | 账号池点击昵称就地编辑；备注存 `state.json`（`alias`），与上游昵称独立、昵称同步不覆盖；账号池 / 用量 / 到期提醒 / 任务中心 / 套餐统一显示 |
 | 🔄 **版本与更新** | 版本号用上海时间标签；更新检查以本仓库 Release 为准；仓库暂无 Release 时显示提示而不是「更新失败」；容器部署更新镜像 |
 
+### 模型名与域前缀
+
+请求里的 `model` 可带 `cn:` / `global:` 前缀（`cn:deepseek-v4.1-flash` / `global:deepseek-v4.1-flash`），它是**网关侧的选号协议**，出站前剥掉、上游只认裸名。**不带前缀固定走 cn 域**，不是两域负载均衡：`/v1/models` 的条目全部带 `cn:` / `global:` 前缀，没有裸名条目（issue #320）。
+
+两个域是不同站点——模型目录、免费窗口、积分各自独立，同名模型的价格常不一样（例：`cn:deepseek-v4.1-flash` 倍率 `x0.11`，`global:` 同名限时 `x0.00`），所以跨域要**点名**。
+
+客户端只肯发裸名、又想让它走别的域：用 `models.aliases` 配一条映射（面板「模型映射」是同一份配置，键不带前缀＝两域都生效，保存即热生效）：
+
+```
+deepseek-v4.1-flash=global:deepseek-v4.1-flash
+```
+
+改道后这个裸名只走国际站号，国际站满了回 `429 pool_busy` 而不会回落 cn（别名是单目标，没有兜底链）；要保留 cn 兜底就别改道，让客户端直接发 `global:` 前缀。
+
 ## 🎬 媒体生成：生图 / 改图 / 出视频 / MCP
 
 网关除了对话，还把 WorkBuddy 的**媒体模型**包成 OpenAI 形态的 HTTP 接口，并额外给出一个 **MCP（Model Context Protocol）** 端点——Claude Code / Codex / Cursor / DeepSeekRuntime（DSH）这类 agent 配一行就能拿到「出图 / 出视频」工具，不必自己实现一遍鉴权、轮询和记账。
@@ -81,7 +95,7 @@ WorkBuddy2API 是一个自托管的 **OpenAI 兼容反向代理网关**，将腾
 |---|---|---|
 | POST | `/v1/images/generations` | 文生图 |
 | POST | `/v1/images/edits` | 改图 / 图生图；`image` 可传公网 URL、`data:` URL 或 multipart 文件 |
-| POST | `/v1/videos` | 提交视频任务（OpenAI Videos 资源的路径，等价于下一行）。缺省 `wait=true`：阻塞到出片后回 200；`wait=false`：秒回 `task_id` |
+| POST | `/v1/videos` | 提交视频任务（OpenAI Videos 资源的路径，等价于下一行）。缺省秒回 `task_id`（异步，客户端自己轮询）；`wait=true` 才阻塞到出片后回 200 |
 | POST | `/v1/videos/generations` | 同上 |
 | GET | `/v1/videos/{task_id}` | 查任务（`queued` / `in_progress` / `completed` / `failed`） |
 | GET | `/v1/videos/{task_id}/content` | 取成品字节（流式转发签名直链，不落盘；任务没出片回 409） |
@@ -116,18 +130,23 @@ curl -s http://127.0.0.1:7863/v1/images/edits \
 ### 出视频（异步任务）
 
 ```bash
-# 提交（不等待）
+# 提交（缺省就是异步：秒回 task_id，不占连接等出片）
 curl -s http://127.0.0.1:7863/v1/videos/generations \
   -H "Authorization: Bearer $WB2API_KEY" -H 'Content-Type: application/json' \
-  -d '{"prompt":"一杯热咖啡，热气缓缓上升","seconds":4,"wait":false}'
+  -d '{"prompt":"一杯热咖啡，热气缓缓上升","seconds":4}'
 # → {"id":"1312831544-WandVideo-…","object":"video","task_id":"…","status":"queued", …}
 
-# 查（阻塞到出片；不用 wait 参数时 POST 就是阻塞语义）
+# 查（GET 不阻塞：立刻回当前状态；status=completed 时 data[].url 就是成品）
 curl -s http://127.0.0.1:7863/v1/videos/1312831544-WandVideo-… \
   -H "Authorization: Bearer $WB2API_KEY"
+
+# 非要同步也行（自己的请求预算够长再这么用：minimax 约 124s、kling 约 473s）
+curl -s http://127.0.0.1:7863/v1/videos/generations \
+  -H "Authorization: Bearer $WB2API_KEY" -H 'Content-Type: application/json' \
+  -d '{"prompt":"一杯热咖啡，热气缓缓上升","seconds":4,"wait":true,"timeout_seconds":900}'
 ```
 
-请求参数：`prompt`（必填）、`model`、`seconds`（实测 4-15）、`resolution`、`aspect_ratio`（`16:9` / `9:16` / `1:1`）、`negative_prompt`、`enable_audio`（默认 `true`）、`watermark`（默认 `true`）、`image`（图生视频，公网/签名 URL）、`last_image`（尾帧）、`reference_images` / `reference_videos` / `reference_audios`（参考素材，`["url", …]` 或上游原形 `[{"image_url": …}]` 都收，网关补成上游的对象数组）、`wait`（缺省 `true`）、`timeout_seconds`（缺省 900，封顶 1800）。除 `wait` / `timeout_seconds` 与三个 `reference_*` 的形状转换外，都原样交给上游。
+请求参数：`prompt`（必填）、`model`、`seconds`（实测 4-15）、`resolution`、`aspect_ratio`（`16:9` / `9:16` / `1:1`）、`negative_prompt`、`enable_audio`（默认 `true`）、`watermark`（默认 `true`）、`image`（图生视频，公网/签名 URL）、`last_image`（尾帧）、`reference_images` / `reference_videos` / `reference_audios`（参考素材，`["url", …]` 或上游原形 `[{"image_url": …}]` 都收，网关补成上游的对象数组）、`wait`（缺省 `false`，异步秒回 `task_id`；`true` 才同步等到出片）、`timeout_seconds`（同步等待上限，配合 `wait:true` 生效：缺省 900，封顶 1800）。除 `wait` / `timeout_seconds` 与三个 `reference_*` 的形状转换外，都原样交给上游。
 
 回执（出片后）：
 
@@ -154,7 +173,8 @@ curl -s http://127.0.0.1:7863/v1/videos/1312831544-WandVideo-… \
 - **上游 `usage` 只回一次**：第一次查到 `completed` 时回，之后重复查询没有 `usage`（kling 连 `size` 都不回）。网关在任务台账里缓存这次用量，重复查询照样能拿到 `credit` / `size` / `seconds`。
 - **计费只记一次**：提交不扣钱，出片完成那一刻按 `usage.credit` 记一次（任务台账里的「已记账」标记 + 同步/异步两条路径共用同一把锁），重复查询、并发查询都不会重复记账。
 - **任务是账号级可见**：上游任务只对提交它的账号可见，账号结构里没有数字租户 id 可以反推，所以网关自己维护「task → 账号」台账；**台账在进程内存里**，重启后查询会退化成逐个账号试、命中即收养（此时若上游不再回 `usage`，这次查询就不带积分明细，但也不会重复扣费）。
-- **kling 慢一个量级**：MCP 默认 `wait=true`，客户端超时要给到 15 分钟以上；只想拿任务号就传 `wait=false`。
+- **kling 慢一个量级**：minimax 一出片约 124s、kling 约 473s，所以 `POST /v1/videos/generations` **缺省异步**——秒回 `task_id`，出片后自己 `GET /v1/videos/{id}` 取。以前缺省是同步等到出片，但任何客户端的单次请求预算都远小于出片时长（实测 DSH 插件 dsh-imagegen 的提交预算是 120s），提交必然在 120s 被客户端掐断：上游任务已建好、积分照扣，客户端只看到断连（面板日志里就是 `video | 499 | total=120.0s | out=interrupted`）。要同步必须显式 `wait=true`，那等于自己认下这段等待预算。
+- **MCP 侧仍默认阻塞**：`generate_video` 的工具描述承诺「默认阻塞等到出片」，所以 MCP 入口在调用方没写 `wait` 时自己补一次 `wait:true`；显式 `wait:false` 照旧秒回 `task_id`，再用 `get_video_task` 收片。
 
 ### 生 3D（异步任务，默认关闭）
 
@@ -420,12 +440,29 @@ HTTP/HTTPS 使用标准代理传输；`socks5` 在本机解析目标域名，`so
 - 模型名可带 `cn:` / `global:` 前缀区分域；不带前缀＝两个域都命中。一条 allow 规则若在该账号所属域**一个模型都没命中**（典型的跨域误挂），视作没挂，不会把这个号静默封死（规则卡上标 `仅 cn 域` 提示）
 - 与 `model_toggle` 手动单点开关叠加（任一为禁即禁），但**都优先于**自动冷却；规则不会自愈，重启后从 `state.json` 的 `model_rules` 恢复
 - 规则卡片上的「应用」可一次给一批账号挂/摘同一条规则
+- **积分线（`min_credits`，只对黑名单）**：填 N 后这条黑名单只在账号积分**低于** N 时生效——高积分的号照旧能用这些模型。用来治「同一批号有的还剩几千分、有的只剩几百」：把贵模型圈进一条带积分线的黑名单，低分的号自动不跑，余额涨回来自动恢复，不用改规则（issue #309）。余额未知（新号还没跑过余额刷新）按 0 算，也就是照拦。白名单配积分线会被拒绝：那会变成「低分号只能用这几个」，语义不同，请用黑名单圈出贵模型
 
 **错误码**：本域所有可选账号都被规则挡住某个模型时，`/v1/chat/completions` 回 **400 `model_not_allowed`**（不是 503 `no_healthy_account`——规则不会自愈，503 会被客户端当成上游抖动反复重试），`error.gateway_hint` 带 `model_rules: N/M account(s) blocked by model rules`。换模型才有用。
 
 ### 连登兑换与抽奖（自动）
 
 成长中心连登档位（连续登录 7/14/28 天）兑换后发放积分 / 能量 / 补签卡 / **抽奖次数**，抽奖次数只能从兑换获得。网关把它挂在每日签到排程末尾自动跑闭环（见[定时任务](#定时任务)）：档位解锁当天自动兑换、有抽奖次数自动抽完，全程无需人工盯。
+
+## 🪟 Windows 桌面使用（托盘 + 静默启动）
+
+发布包用 `-H=windowsgui` 构建，双击 `wb2api.exe` 不再弹出 cmd 窗口；启动后自动用默认浏览器打开控制台，系统托盘右键菜单顶部显示「积分剩余/总额」与「今日消耗积分」（与控制台顶部卡片、用量页「今天」同源），并可「打开控制台」或「退出」（退出走完整优雅停机，池状态先落盘）。桌面日志按天写到 `%APPDATA%\workbuddy2api\wb2api-YYYY-MM-DD.log`（保留最近 7 天），窗口隐藏后仍可排障。
+
+- 账号凭证默认平铺在 `%APPDATA%\workbuddy2api\workbuddy-<uid>.json`；旧 `./auths`、`%APPDATA%\auths` 和 `%APPDATA%\workbuddy2api\auths` 里的账号文件会尝试复制过去（同名文件不覆盖）。**任一旧账号复制失败或目标目录不可写时会保持原 `auth_dir`**，不会把号池切空；确认新目录加载正常后旧副本可自行删除。
+- 面板 / 请求 / 任务日志仍与 `state_file` 同目录（默认 `./data/`），不随账号目录搬迁；旧日志文件不会自动迁移。
+- 不需要自动打开控制台时设环境变量 `WB2A_NO_BROWSER=1`。
+- 需要临时看控制台输出时设 `WB2A_CONSOLE=1`（自行用 `go build` 编译的 exe 才会生效；发布包本身是 GUI 子系统，没有控制台）。
+- 自行编译隐藏 cmd：`go build -ldflags="-H=windowsgui" -o wb2api.exe ./cmd/server`。
+
+### 非桌面 / 容器部署影响
+
+- Linux / macOS 无系统托盘，**默认不自动打开浏览器**；需要时显式设 `WB2A_OPEN_BROWSER=1`，无头环境保持默认即可，不会每次启动去执行 `xdg-open`。
+- 服务器 / 容器部署**不搬凭证目录**：`auth_dir` 默认仍是程序目录 `./auths`（`%APPDATA%` 那套只在 Windows 生效），`auths/` + `data/` 的挂载与备份习惯不变，升级不需要改路径。
+- `login.sh` 默认仍写程序目录 `./auths`，与容器挂载流程一致；若服务端显式设置了 `auth_dir`（包括 Windows 桌面默认目录），给 `login.sh` 设同一个 `WB2A_AUTH_DIR` 指向**容器内实际路径**，不要直接写宿主 `$APPDATA` / `$XDG_CONFIG_HOME` 路径。备份 / 迁移也按实际 `auth_dir` 与 `state_file` 目录进行。
 
 ## 🔄 版本与更新
 

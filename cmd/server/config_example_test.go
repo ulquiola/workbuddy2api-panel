@@ -27,8 +27,8 @@ func TestConfigExampleIsValid(t *testing.T) {
 		t.Fatalf("%s 无法解析为 Config: %v", path, err)
 	}
 	// 新增的对外配置项必须在示例里可见，否则用户只能从 README 反推。
-	if c.Features.SanitizeBrandScope != "all" {
-		t.Errorf("features.sanitize_brand_scope 示例值应为 all，得到 %q", c.Features.SanitizeBrandScope)
+	if c.Features.SanitizeBrandScope != "identity" {
+		t.Errorf("features.sanitize_brand_scope 示例值应为 identity，得到 %q", c.Features.SanitizeBrandScope)
 	}
 	if !c.Features.SanitizeBlacklistFingerprints {
 		t.Error("features.sanitize_blacklist_fingerprints 示例值应为 true")
@@ -65,5 +65,10 @@ func TestConfigExampleIsValid(t *testing.T) {
 	}
 	if !c.Features.ThreeDAutoToken {
 		t.Error("features.three_d_auto_token 示例值应为 true（自动签发默认开启）")
+	}
+	// security.ip_blacklist（issue #244）：示例必须是存在的数组，否则用户不知道
+	// 网关能在入口封 IP（标题是「功能升级」，但配置项根本看不见就等于没有）。
+	if c.Security.IPBlacklist == nil {
+		t.Error("security.ip_blacklist 示例应存在（空数组即可）")
 	}
 }
