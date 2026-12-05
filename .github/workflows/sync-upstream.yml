@@ -2,13 +2,16 @@ name: sync-upstream
 
 # 把上游 main 快进同步到本仓库 main（本仓库是 misakano7545/workbuddy2api-panel 的 fork）。
 #
-# 走 GitHub 官方的 merge-upstream API（等价于网页上的「Sync fork」），不走 git push：
-# GITHUB_TOKEN 是 GitHub App token，没有 `workflows` 权限，main 只要包含上游对
-# .github/workflows/* 的修改，`git push` 就会被
+# 为什么必须用 PAT（secrets.SYNC_TOKEN），而不是内置 GITHUB_TOKEN：
+# 上游只要有一笔提交改了 .github/workflows/*，git push 就会被拒
 #   refusing to allow a GitHub App to create or update workflow ... without `workflows` permission
-# 拒绝。merge-upstream 由 GitHub 服务端执行合并，只看 token 的仓库写权限，因此不受
-# 这条限制，也不需要额外保存 PAT。API 只会做 fast-forward：main 有本地提交（分叉）时
-# 返回 409，任务失败而不是静默合并或覆盖。
+# 内置 GITHUB_TOKEN 是 GitHub App token，按设计拿不到 `workflows` 权限；
+# 官方的 merge-upstream API（网页「Sync fork」同款）用 GITHUB_TOKEN 调用也会返回同样的 422。
+# 因此这里改用 fine-grained PAT：Repository access 只选本仓库，
+# 权限只要 Contents: Read and write + Workflows: Read and write。
+#
+# 仍然只做 fast-forward：main 有本地提交（分叉）时 merge-upstream 返回 409，任务失败，
+# 不会静默合并或覆盖。
 on:
   schedule:
     # UTC，每 6 小时的第 17 分（上海时间 01:17 / 07:17 / 13:17 / 19:17）。
@@ -16,8 +19,8 @@ on:
     - cron: "17 */6 * * *"
   workflow_dispatch:
 
-permissions:
-  contents: write
+# 不用内置 GITHUB_TOKEN，给它最小权限即可。
+permissions: {}
 
 concurrency:
   group: sync-upstream-main
@@ -28,9 +31,18 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - name: Check SYNC_TOKEN
+        env:
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        run: |
+          if [ -z "${SYNC_TOKEN:-}" ]; then
+            echo "::error::缺少 secrets.SYNC_TOKEN。请创建 fine-grained PAT（仅本仓库；Contents: Read and write + Workflows: Read and write），在 Settings → Secrets and variables → Actions 里命名为 SYNC_TOKEN。"
+            exit 1
+          fi
+
       - name: Fast-forward main from upstream
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
@@ -48,11 +60,19 @@ jobs:
 
           case "$code" in
             200)
-              # merge_type: fast-forward / none（已是最新）
+              # merge_type: fast-forward（有更新）/ none（已是最新）
               echo "同步完成（见上方 merge_type / base_branch）"
               ;;
             409)
               echo "::error::main 与上游已分叉（main 有上游没有的提交），拒绝自动同步。请人工处理后再恢复定时任务。"
+              exit 1
+              ;;
+            401)
+              echo "::error::SYNC_TOKEN 无效或已过期，请重新签发 PAT 并更新 secret。"
+              exit 1
+              ;;
+            403|422)
+              echo "::error::SYNC_TOKEN 权限不足（HTTP $code）。需要 Contents: Read and write 与 Workflows: Read and write；若提示 workflows permission，说明漏了 Workflows 权限。"
               exit 1
               ;;
             *)
