@@ -1,16 +1,18 @@
 name: sync-upstream
 
-# 把上游 main 快进同步到本仓库 main（本仓库是 misakano7545/workbuddy2api-panel 的 fork）。
+# 统一把四个 fork 的镜像分支快进到各自上游（本仓库是 misakano7545/workbuddy2api-panel 的 fork）。
 #
 # 为什么必须用 PAT（secrets.SYNC_TOKEN），而不是内置 GITHUB_TOKEN：
 # 上游只要有一笔提交改了 .github/workflows/*，git push 就会被拒
 #   refusing to allow a GitHub App to create or update workflow ... without `workflows` permission
 # 内置 GITHUB_TOKEN 是 GitHub App token，按设计拿不到 `workflows` 权限；
 # 官方的 merge-upstream API（网页「Sync fork」同款）用 GITHUB_TOKEN 调用也会返回同样的 422。
-# 因此这里改用 fine-grained PAT：Repository access 只选本仓库，
+# 因此这里用 fine-grained PAT：Repository access 覆盖下面四个仓库，
 # 权限只要 Contents: Read and write + Workflows: Read and write。
 #
-# 仍然只做 fast-forward：main 有本地提交（分叉）时 merge-upstream 返回 409，任务失败，
+# 集中在一个仓库里同步的好处：ulquiola/siyuan 的 Actions 目前被 GitHub 禁用，
+# 它自己的定时任务跑不起来；由本仓库代为调用 merge-upstream 不受影响。
+# 仍然只做 fast-forward：分支有本地提交（分叉）时返回 409，任务失败，
 # 不会静默合并或覆盖。
 on:
   schedule:
@@ -22,28 +24,42 @@ on:
 # 不用内置 GITHUB_TOKEN，给它最小权限即可。
 permissions: {}
 
-concurrency:
-  group: sync-upstream-main
-  cancel-in-progress: false
-
 jobs:
   sync:
+    name: ${{ matrix.repo }}:${{ matrix.branch }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # matrix 上下文只在 job 级可用（workflow 级 concurrency 不认 matrix）。
+    concurrency:
+      group: sync-upstream-${{ matrix.repo }}
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - repo: ulquiola/workbuddy2api-panel
+            branch: main
+          - repo: ulquiola/siyuan
+            branch: master
+          - repo: ulquiola/octopus
+            branch: master
+          - repo: ulquiola/ZCode
+            branch: main
     steps:
       - name: Check SYNC_TOKEN
         env:
           SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
         run: |
           if [ -z "${SYNC_TOKEN:-}" ]; then
-            echo "::error::缺少 secrets.SYNC_TOKEN。请创建 fine-grained PAT（仅本仓库；Contents: Read and write + Workflows: Read and write），在 Settings → Secrets and variables → Actions 里命名为 SYNC_TOKEN。"
+            echo "::error::缺少 secrets.SYNC_TOKEN。请创建 fine-grained PAT（覆盖四个仓库；Contents: Read and write + Workflows: Read and write），在 Settings → Secrets and variables → Actions 里命名为 SYNC_TOKEN。"
             exit 1
           fi
 
-      - name: Fast-forward main from upstream
+      - name: Fast-forward ${{ matrix.branch }} from upstream
         env:
           GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
-          REPO: ${{ github.repository }}
+          TARGET_REPO: ${{ matrix.repo }}
+          TARGET_BRANCH: ${{ matrix.branch }}
         run: |
           set -euo pipefail
           resp=$(mktemp)
@@ -52,27 +68,36 @@ jobs:
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Accept: application/vnd.github+json" \
             -H "X-GitHub-Api-Version: 2022-11-28" \
-            "https://api.github.com/repos/$REPO/merge-upstream" \
-            -d '{"branch":"main"}')
+            "https://api.github.com/repos/$TARGET_REPO/merge-upstream" \
+            -d "{\"branch\":\"$TARGET_BRANCH\"}")
           echo "HTTP $code"
           cat "$resp"
           echo
 
           case "$code" in
             200)
-              # merge_type: fast-forward（有更新）/ none（已是最新）
-              echo "同步完成（见上方 merge_type / base_branch）"
+              mt=$(grep -o '"merge_type"[[:space:]]*:[[:space:]]*"[^"]*"' "$resp" | sed 's/.*"\([^"]*\)"$/\1/' || true)
+              echo "merge_type=$mt"
+              if [ -n "$mt" ] && [ "$mt" != "fast-forward" ] && [ "$mt" != "none" ]; then
+                echo "::error::merge_type=$mt，不是纯 fast-forward，拒绝接受该结果（请人工检查 $TARGET_REPO 的 $TARGET_BRANCH）。"
+                exit 1
+              fi
+              echo "同步完成"
               ;;
             409)
-              echo "::error::main 与上游已分叉（main 有上游没有的提交），拒绝自动同步。请人工处理后再恢复定时任务。"
+              echo "::error::$TARGET_BRANCH 与上游已分叉（本分支有上游没有的提交），拒绝自动同步。请人工处理。"
               exit 1
               ;;
             401)
               echo "::error::SYNC_TOKEN 无效或已过期，请重新签发 PAT 并更新 secret。"
               exit 1
               ;;
-            403|422)
-              echo "::error::SYNC_TOKEN 权限不足（HTTP $code）。需要 Contents: Read and write 与 Workflows: Read and write；若提示 workflows permission，说明漏了 Workflows 权限。"
+            403|404)
+              echo "::error::SYNC_TOKEN 对 $TARGET_REPO 权限不足（HTTP $code）：确认 PAT 的 Repository access 包含该仓库，且 Contents: Read and write。"
+              exit 1
+              ;;
+            422)
+              echo "::error::$TARGET_REPO 返回 422。若是 workflows permission，说明 PAT 漏了 Workflows: Read and write；否则检查该仓库是否允许 Actions/merge-upstream。"
               exit 1
               ;;
             *)
