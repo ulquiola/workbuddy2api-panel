@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -291,8 +292,20 @@ type Config struct {
 		TLSFingerprint string `json:"tls_fingerprint"`
 		// HeaderTimeoutSeconds 聊天 SSE 首字节前（响应头）上限；<=0 回落 TimeoutSeconds。
 		HeaderTimeoutSeconds int `json:"header_timeout_seconds"`
+		// ModelHeaderTimeoutSeconds 按模型覆盖首字节上限（秒）。键可带 realm: 前缀
+		// （"cn:glm-5.3-flash"）也可写裸名；命中优先于 header_timeout_seconds。
+		// 用途：慢推理模型给 600s，快模型压到 240s，坏号/坏节点更早换，不搞一刀切。
+		ModelHeaderTimeoutSeconds map[string]int `json:"model_header_timeout_seconds"`
 		// IdleTimeoutSeconds 聊天 SSE 流中空闲上限（活跃吐数据续命不掐）；<=0 回落默认 300。
 		IdleTimeoutSeconds int `json:"idle_timeout_seconds"`
+		// ConnPoolPerCredential 按账号凭据隔离出站连接池（默认 true）。
+		// 上游在一条 TCP/TLS 连接上先后看到两个 Authorization 就是跨账号关联线索，
+		// 与「每账号一台设备」的指纹口径冲突。关掉即回落单池（改动前行为）。
+		ConnPoolPerCredential *bool `json:"conn_pool_per_credential"`
+		// ConnPoolMaxIdentities 派生池数量上限，0 = 不限；超限按最久未用淘汰。
+		ConnPoolMaxIdentities int `json:"conn_pool_max_identities"`
+		// ConnPoolIdleSeconds 派生池空转淘汰秒数，0 = 不按时间淘汰。
+		ConnPoolIdleSeconds int `json:"conn_pool_idle_seconds"`
 		// UserAgent 出站 User-Agent 显式覆盖（非空时全路径生效，优先于默认三段式）。
 		// 全部出站请求生效：chat/refresh/checkin/balance/report/travel/FetchModels。
 		// 默认值已对齐官方 WorkBuddy 桌面形态（三段式），用户仍可配完全自定义值改写。
@@ -439,6 +452,15 @@ type Config struct {
 		// （别名不能绕过黑名单）。响应/日志/账本按实际生效模型名口径。
 		// 面板保存后经 livecfg 热生效，无需重启。
 		Aliases []string `json:"aliases"`
+		// BareRealm 裸名域偏好（issue #320）："" / "cn" = 裸名固定走 cn 域（现状，
+		// 默认值零变化）；"global" = global 有健康号**且**该域目录里确有这个模型
+		// 才走 global，否则回 cn；"auto" = 两域目录都已知时按「可接号数」取多，
+		// 平手回 cn。目录未知（未探测/探测失败）的域不参与选择，一律退回 cn——
+		// 宁可回到现状，也不把裸名打到没有这个模型的域上（上游回请求级 4xx，
+		// 换号也没用）。只作用于 chat 主路径（/v1/chat/completions、/v1/messages、
+		// /v1/responses 三协议共用同一入口）；显式 cn: / global: 前缀与别名目标
+		// 永远不被改写。面板保存后经 livecfg 热生效，无需重启。
+		BareRealm string `json:"bare_realm"`
 	} `json:"models"`
 
 	// Security 入站访问控制（issue #244）。
@@ -590,12 +612,33 @@ type Config struct {
 		// 只对 6004 生效；11102/11101/普通 429/5xx 都不降级。
 		// 缺省 nil = 不降级（对老配置零影响）。
 		ModelFallback map[string]string `json:"model_fallback"`
+
+		// QuotaScanEnabled 主动配额扫描开关。**默认 false**：这是真计费请求
+		// （每条线一次最小对话），不是免费探测，必须运维显式 opt-in。
+		// 只在启动装配期读取（建/销毁状态机），**改完要重启**，列在 restartRequiredFields。
+		QuotaScanEnabled bool `json:"quota_scan_enabled"`
+		// QuotaScanIntervalMinutes 扫描周期，默认 360（6 小时），合法区间 30~10080。
+		// 比额度重置周期更密没有收益：满的线在重置前扫多少次都是满的。
+		QuotaScanIntervalMinutes int `json:"quota_scan_interval_minutes"`
+		// QuotaScanBatch 每轮最多发几条。串行 + 间隔，别和真实请求抢上游。
+		QuotaScanBatch int `json:"quota_scan_batch"`
+		// QuotaScanModels 要盯的模型白名单；空 = 用每个账号近期实测过的模型。
+		// 只在启动装配期注入 scheduler（改完要重启），与周期/条数/阈值的热生效不同。
+		QuotaScanModels []string `json:"quota_scan_models"`
+		// QuotaScanMaxFails 连续失败几次推到下一周期（不再短退避）。
+		QuotaScanMaxFails int `json:"quota_scan_max_fails"`
 	} `json:"pool"`
 
 	SessionSticky struct {
 		Enabled    bool   `json:"enabled"`     // 默认 true
 		TTL        string `json:"ttl"`         // 会话绑定 TTL，默认 "30m"
 		GCInterval string `json:"gc_interval"` // 会话 GC 周期，默认 "5m"
+		// HistoryDepth 每个会话保留的候选账号数（MRU 列表长度），默认 3。
+		// 1 = 退回单值绑定（与引入本字段前行为一致）。见 session.Config.HistoryDepth。
+		HistoryDepth int `json:"history_depth"`
+		// MaxMessages 消息条数超过该值的请求不参与粘性绑定（池内轮换），默认 0 = 不限。
+		// 只给「超大 body 稳定复现断连」的部署用；开启后这类对话每轮 miss 前缀缓存。
+		MaxMessages int `json:"max_messages"`
 	} `json:"session_sticky"`
 
 	// Jitter 在 schedule 里。下面几段缺省关闭，旧配置行为不变。
@@ -780,8 +823,20 @@ func migrateAuthFiles(src, dst string) authMigration {
 
 // migrateLegacyAuths 兼容程序目录 ./auths、%APPDATA%\auths 以及
 // %APPDATA%\workbuddy2api\auths 三个旧位置。
+//
+// 只跑一次（issue #336）：旧目录里的原件按设计保留，所以「看目标不存在就拷」这个
+// 判据会让面板里删掉的号在下次启动被旧目录里那份重新拷回来——用户看到的是
+// 「移除的账号过一会自己复活」。迁移的语义是「升级时搬一次家」，不是「每次启动都
+// 拿旧目录补齐」，因此成功后落一个标记，之后一律跳过。
 func migrateLegacyAuths(dst string) authMigration {
 	if os.Getenv("WB2A_NO_AUTH_MIGRATION") != "" {
+		return authMigration{}
+	}
+	if dst == "" {
+		return authMigration{}
+	}
+	marker := filepath.Join(dst, legacyMigrationMarker)
+	if _, err := os.Stat(marker); err == nil {
 		return authMigration{}
 	}
 	var total authMigration
@@ -790,8 +845,21 @@ func migrateLegacyAuths(dst string) authMigration {
 		total.found += r.found
 		total.failed += r.failed
 	}
+	// 有文件没迁成就先不落标记：下次启动还要再试（迁移失败时 applyAuthDirDefault
+	// 本来也会保持旧目录，两者口径一致）。
+	if total.failed == 0 {
+		if err := os.MkdirAll(dst, 0o700); err == nil {
+			if err := safefile.Write(marker, []byte("legacy auths migrated; delete this file to re-run migration\n"), 0o600); err != nil {
+				log.Printf("WARN: 写迁移标记 %s 失败: %v（下次启动会再迁移一次）", marker, err)
+			}
+		}
+	}
 	return total
 }
+
+// legacyMigrationMarker 迁移完成标记文件名（落在新账号目录里，不匹配 workbuddy*.json，
+// 不会被当成账号文件）。要重新迁移时删掉它即可。
+const legacyMigrationMarker = ".legacy-auths-migrated"
 
 // applyAuthDirDefault 把旧默认目录升级到 %APPDATA%\workbuddy2api。
 // 显式配置或 WB2A_AUTH_DIR 覆盖的值一律不动。迁移失败时保持原 AuthDir，
@@ -926,9 +994,22 @@ func Default() *Config {
 	c.Pool.CostExploreInterval = "30m"
 	// 窗口用量调度默认 1h（issue #112：热点号降权，把流量摊给闲置号）；"0" 关停。
 	c.Pool.BalanceWindow = "1h"
+	// 主动配额扫描默认关闭：每条线都要真发一次对话，是计费行为，必须显式开。
+	c.Pool.QuotaScanEnabled = false
+	c.Pool.QuotaScanIntervalMinutes = 360
+	c.Pool.QuotaScanBatch = 4
+	c.Pool.QuotaScanMaxFails = 3
 	c.SessionSticky.Enabled = true
 	c.SessionSticky.TTL = "30m"
 	c.SessionSticky.GCInterval = "5m"
+	// 每会话保留 3 个候选号（暖号复用）；超长不钉默认关（0）。
+	c.SessionSticky.HistoryDepth = 3
+	// 连接池按凭据隔离默认开启：这是身份隔离的一部分，不是性能调优。
+	connPoolOn := true
+	c.Upstream.ConnPoolPerCredential = &connPoolOn
+	c.Upstream.ConnPoolMaxIdentities = 512
+	c.Upstream.ConnPoolIdleSeconds = 300
+	c.SessionSticky.MaxMessages = 0
 	c.Admin.AuditFile = "./data/admin_audit.log"
 	c.Alerting.IntervalSeconds = 30
 	c.Alerting.TimeoutSeconds = 5
@@ -968,6 +1049,88 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 	return c, nil
+}
+
+// FillMissingConfigKeys 把「当前版本才有、用户 config.json 里没有」的配置项按默认值
+// 补写进去，返回补上的键路径（点分隔、已排序）。
+//
+// 为什么需要：Load 先铺 Default() 再解析文件，缺键在运行时本来就是默认值——行为一直
+// 是对的，只是升级后用户翻自己的 config.json 根本看不出多了哪些开关（issue #341，例
+// 子就是 pool.quota_scan_enabled）。这里只补缺的键：已有值一个字节不动（数字用
+// UseNumber 保住原字面量），用户手写的未知键原样保留，写盘走 safefile 原子替换并留
+// config.json.bak。什么都不缺时不重写文件（稳态零副作用）。
+func FillMissingConfigKeys(path string) ([]string, error) {
+	if path == "" {
+		return nil, nil
+	}
+	raw, err := safefile.Read(path, nil)
+	if err != nil {
+		return nil, err
+	}
+	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber() // 保住大整数/小数的原字面量，别经 float64 走一圈
+	cur := map[string]any{}
+	if err := dec.Decode(&cur); err != nil {
+		return nil, fmt.Errorf("parse config: %w", err)
+	}
+	def, err := defaultConfigMap()
+	if err != nil {
+		return nil, err
+	}
+	added := mergeMissingKeys(cur, def, "")
+	if len(added) == 0 {
+		return nil, nil
+	}
+	sort.Strings(added)
+	out, err := json.MarshalIndent(cur, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("marshal config: %w", err)
+	}
+	if err := safefile.WriteKeep(path, out, 0o600); err != nil {
+		return nil, fmt.Errorf("write config: %w", err)
+	}
+	return added, nil
+}
+
+// defaultConfigMap 是「当前版本认识的配置项」及其默认值，口径同 WriteDefault
+// 生成起步配置（Default() + normalize 补齐展示值）。
+func defaultConfigMap() (map[string]any, error) {
+	c := Default()
+	_ = c.normalize() // Default() 全合法，这里只补 header/idle 超时之类的展示值
+	b, err := json.Marshal(c)
+	if err != nil {
+		return nil, fmt.Errorf("marshal default config: %w", err)
+	}
+	m := map[string]any{}
+	if err := json.Unmarshal(b, &m); err != nil {
+		return nil, fmt.Errorf("parse default config: %w", err)
+	}
+	return m, nil
+}
+
+// mergeMissingKeys 递归补缺，返回补上的键路径（点分隔）。
+func mergeMissingKeys(dst, def map[string]any, prefix string) []string {
+	var added []string
+	for k, v := range def {
+		p := prefix + k
+		have, ok := dst[k]
+		if !ok {
+			// 空 api_key 不补：文件里没这一项 = 不鉴权，塞个空串只会让人以为配过。
+			if p == "api_key" {
+				continue
+			}
+			dst[k] = v
+			added = append(added, p)
+			continue
+		}
+		dstMap, dOK := have.(map[string]any)
+		defMap, sOK := v.(map[string]any)
+		if dOK && sOK { // 两边都是对象才下钻；类型不对就当用户自定义，不碰
+			added = append(added, mergeMissingKeys(dstMap, defMap, p+".")...)
+		}
+	}
+	return added
 }
 
 // ParseConfigInto 把 JSON 覆盖到 c 上并 normalize（不做 env、不读文件）。
@@ -1263,6 +1426,13 @@ func (c *Config) normalize() error {
 	if strings.TrimSpace(c.AuthDir) == "" {
 		c.AuthDir = defaultAuthDir()
 	}
+	// 裸名域偏好（issue #320）：写错的值静默跳过等于「配了不生效」，保存时就点名。
+	switch v := strings.ToLower(strings.TrimSpace(c.Models.BareRealm)); v {
+	case "", "cn", "global", "auto":
+		c.Models.BareRealm = v
+	default:
+		return fmt.Errorf("models.bare_realm: %q 不是合法档位（留空 / cn / global / auto）", c.Models.BareRealm)
+	}
 	if err = c.normalizeThinking(); err != nil {
 		return err
 	}
@@ -1388,6 +1558,13 @@ func (c *Config) normalize() error {
 	if c.SessionGCInterval, err = time.ParseDuration(c.SessionSticky.GCInterval); err != nil {
 		return fmt.Errorf("session_sticky.gc_interval: %w", err)
 	}
+	// 负值视为「用默认」：HistoryDepth 0/负 → session.New 内取 3；MaxMessages 负 → 不限。
+	if c.SessionSticky.HistoryDepth < 0 {
+		c.SessionSticky.HistoryDepth = 0
+	}
+	if c.SessionSticky.MaxMessages < 0 {
+		c.SessionSticky.MaxMessages = 0
+	}
 	// 快过期窗口：空 = 禁用（ExpiringSoonDur 0）；非空必须可解析（拼写错误 fail fast）。
 	if c.Pool.ExpiringSoon != "" {
 		if c.ExpiringSoonDur, err = time.ParseDuration(c.Pool.ExpiringSoon); err != nil {
@@ -1442,6 +1619,23 @@ func (c *Config) normalize() error {
 	// 不设非零默认是有意的——这是钱相关开关，升级不该静默放宽既有防护。
 	if c.Pool.CreditFloorMaxRate < 0 {
 		c.Pool.CreditFloorMaxRate = 0
+	}
+	// 主动配额扫描参数（面板配置页可改）。周期按 quotascan 的合法区间钳制：
+	// 太密会把上游打穿、太疏等于没开；0/负数一律回落默认 360，不表示「关闭」——
+	// 关闭只由 quota_scan_enabled 决定，两个语义分开。
+	switch {
+	case c.Pool.QuotaScanIntervalMinutes <= 0:
+		c.Pool.QuotaScanIntervalMinutes = 360
+	case c.Pool.QuotaScanIntervalMinutes < 30:
+		c.Pool.QuotaScanIntervalMinutes = 30
+	case c.Pool.QuotaScanIntervalMinutes > 10080:
+		c.Pool.QuotaScanIntervalMinutes = 10080
+	}
+	if c.Pool.QuotaScanBatch <= 0 {
+		c.Pool.QuotaScanBatch = 4
+	}
+	if c.Pool.QuotaScanMaxFails <= 0 {
+		c.Pool.QuotaScanMaxFails = 3
 	}
 	if c.Pool.BreakerThreshold <= 0 {
 		c.Pool.BreakerThreshold = 3
@@ -1506,6 +1700,17 @@ func (c *Config) normalize() error {
 	// 任务书约定：0 一律视为"未设置"走默认，真正的"禁用"留待后续（避免歧义）。
 	if c.Upstream.HeaderTimeoutSeconds <= 0 {
 		c.Upstream.HeaderTimeoutSeconds = c.Upstream.TimeoutSeconds
+	}
+	if len(c.Upstream.ModelHeaderTimeoutSeconds) > 0 {
+		clean := make(map[string]int, len(c.Upstream.ModelHeaderTimeoutSeconds))
+		for k, v := range c.Upstream.ModelHeaderTimeoutSeconds {
+			key := strings.ToLower(strings.TrimSpace(k))
+			if key == "" || v <= 0 || v > 3600 {
+				return fmt.Errorf("upstream.model_header_timeout_seconds[%q]: 须为 1..3600 秒", k)
+			}
+			clean[key] = v
+		}
+		c.Upstream.ModelHeaderTimeoutSeconds = clean
 	}
 	if c.Upstream.IdleTimeoutSeconds <= 0 {
 		c.Upstream.IdleTimeoutSeconds = 300
@@ -1584,7 +1789,7 @@ func (c *Config) normalize() error {
 	case "identity":
 		c.Features.SanitizeBrandScope = "identity"
 	default:
-		return fmt.Errorf("features.sanitize_brand_scope: %q 非法（all = 所有消息角色；identity = 仅 system/developer）", c.Features.SanitizeBrandScope)
+		return fmt.Errorf("features.sanitize_brand_scope: %q 非法（all = 所有消息角色；identity = 仅 system/developer，工具描述两种档位都洗）", c.Features.SanitizeBrandScope)
 	}
 	if err := c.normalizeAlerting(); err != nil {
 		return err
@@ -1631,6 +1836,21 @@ func (c *Config) normalize() error {
 // 悄悄按 max 跑，用户无从判断策略是否生效。thinking.model_defaults 的 val 为
 // "" 或 "inherit" 表示「不覆盖」（等价于删除该键），用于面板「恢复全局默认」；
 // val 可以是 off（该模型在网关侧固定关闭思考），全局 default_effort 不允许 off。
+// ModelHeaderTimeoutDurations 把按模型的首字节秒表转成 duration 表。
+// 键在 normalize() 里已归一为小写裸名/带前缀形式，这里直接透传。
+func (c *Config) ModelHeaderTimeoutDurations() map[string]time.Duration {
+	if len(c.Upstream.ModelHeaderTimeoutSeconds) == 0 {
+		return nil
+	}
+	out := make(map[string]time.Duration, len(c.Upstream.ModelHeaderTimeoutSeconds))
+	for k, v := range c.Upstream.ModelHeaderTimeoutSeconds {
+		if v > 0 {
+			out[k] = time.Duration(v) * time.Second
+		}
+	}
+	return out
+}
+
 func (c *Config) normalizeThinking() error {
 	c.Thinking.DefaultEffort = strings.ToLower(strings.TrimSpace(c.Thinking.DefaultEffort))
 	if c.Thinking.DefaultEffort == "" {

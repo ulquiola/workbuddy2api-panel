@@ -213,9 +213,9 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 			disabled:                 s.Disabled,
 			paused:                   s.Paused,
 			group:                    s.Group,
+			remark:                   s.Remark,
 			ruleIDs:                  append([]string(nil), s.ModelRules...),
 			reason:                   s.Reason,
-			alias:                    s.Alias,
 			disabledAt:               s.DisabledAt,
 			until:                    s.Until,
 			coolKind:                 s.CoolKind,
@@ -228,6 +228,12 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 			softStreak:               s.SoftStreak,
 			sessionDeadFails:         s.SessionDeadFails,
 			consecutiveFails:         s.ConsecutiveFails,
+		}
+		// 旧 state.json 的 alias（本仓库早期字段）迁到 remark：上游已把账号备注收敛到
+		// remark，二者语义相同。迁移后不再写 alias，下次落盘即清掉旧键。
+		if e.remark == "" && s.Alias != "" {
+			e.remark = s.Alias
+			migratedState = true
 		}
 		// 亚积分余量合法性：越界/非有限值（旧数据或手改）清 0，保守回退整数口径。
 		if math.IsNaN(e.creditsRemainder) || math.IsInf(e.creditsRemainder, 0) || e.creditsRemainder < -0.5 || e.creditsRemainder >= 0.5 {
@@ -423,7 +429,7 @@ func stateOf(e *entry, now time.Time) stateAccount {
 		Disabled:                 e.disabled,
 		Paused:                   e.paused,
 		Group:                    e.group,
-		Alias:                    e.alias,
+		Remark:                   e.remark,
 		SuccessCount:             e.successCount,
 		ErrTotal:                 e.errTotal,
 		LastSuccess:              e.lastSuccess,

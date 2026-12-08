@@ -23,7 +23,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
 	"github.com/misakano7545/workbuddy2api-panel/internal/balance"
@@ -32,9 +31,11 @@ import (
 	"github.com/misakano7545/workbuddy2api-panel/internal/livecfg"
 	"github.com/misakano7545/workbuddy2api-panel/internal/pool"
 	"github.com/misakano7545/workbuddy2api-panel/internal/proxypool"
+	"github.com/misakano7545/workbuddy2api-panel/internal/quotascan"
 	"github.com/misakano7545/workbuddy2api-panel/internal/ratelimit"
 	"github.com/misakano7545/workbuddy2api-panel/internal/reqlog"
 	"github.com/misakano7545/workbuddy2api-panel/internal/scheduler"
+	"github.com/misakano7545/workbuddy2api-panel/internal/taskhist"
 	"github.com/misakano7545/workbuddy2api-panel/internal/updater"
 	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
 	"github.com/misakano7545/workbuddy2api-panel/internal/usage"
@@ -74,6 +75,16 @@ type Config struct {
 
 	// StickyCount 返回粘性会话绑定数；nil 时报告 0。
 	StickyCount func() int
+
+	// Tasks 任务历史读取源（见 internal/taskhist）；nil 时 /panel/api/tasks 返回 501。
+	// 只读：写入在 scheduler，面板只管展示。
+	Tasks *taskhist.Store
+	// 主动配额扫描（见 internal/quotascan）：全部可为零值，视图随之降级。
+	QuotaScan                *quotascan.Recorder
+	RunQuotaScan             func() int
+	QuotaScanEnabled         func() bool
+	QuotaScanIntervalMinutes int
+	QuotaScanBatch           int
 
 	// RescueToday 今日各类救援次数（narration/toolonly/starved）；nil 时不上报。
 	// 用来把「今天怎么突然多花了钱」变成面板上一眼能看到的数（issue #273）。
@@ -132,6 +143,9 @@ type Panel struct {
 	loginMu sync.Mutex
 	logins  map[string]loginSession
 
+	// quotaScanRun 手动触发的运行态（见 quotascan.go）。
+	qsRun quotaScanRunState
+
 	// taskMu/taskLocks 一键完成任务的 per-account 互斥：同一账号的任务动作
 	// （单任务 / 全量）同时只允许一条在跑。重复点击直接返回 409"仍在执行"，
 	// 而不是并发跑两遍浪费上游请求（动作虽幂等，expert 系每遍含 8 次真实对话）。
@@ -183,6 +197,9 @@ type Panel struct {
 	// campaignCacheMu/campaignCache 活动进度查询的短时缓存（campaign.go）。
 	campaignCacheMu sync.Mutex
 	campaignCache   campaignCacheEntry
+	// campaignCodeMu/campaignCode 从官方横幅发现的活动码短时缓存（campaign.go）。
+	campaignCodeMu sync.Mutex
+	campaignCode   campaignCodeEntry
 	// taskLive 实时任务快照与「同一时刻只跑一轮」的闸门（tasklive.go）。
 	taskLive liveCache
 }
@@ -295,7 +312,12 @@ func (p *Panel) routes() {
 	// 清空请求事件归档（issue #160）：日志留存归运营自己管，别只能等定期 prune。
 	p.mux.HandleFunc("POST /panel/api/request_logs/clear", p.requestLogsClear)
 	p.mux.HandleFunc("GET /panel/api/credit_history", p.creditHistory)
+	p.mux.HandleFunc("GET /panel/api/tasks", p.taskHistory)
+	p.mux.HandleFunc("GET /panel/api/quotascan", p.quotaScan)
+	p.mux.HandleFunc("POST /panel/api/quotascan/run", p.quotaScanRun)
 	p.mux.HandleFunc("GET /panel/api/models", p.models)
+	// 单模型测试：把一次最小对话钉在指定账号上（issue #334）。旁路观测，不动选号状态。
+	p.mux.HandleFunc("POST /panel/api/models/test", p.modelTest)
 	// (账号 × 模型) 手动开关：运维显式禁用某账号的某模型（永久语义，仅手动解）。
 	// 与上游触发的临时冷却（6004/11102）正交，且手动优先。
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/model_toggle", p.modelToggle)
@@ -322,11 +344,11 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("POST /panel/api/accounts/add_apikey", p.addAPIKey)
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/revive", p.accountRevive)
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/disable", p.accountDisable)
-	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/alias", p.accountAlias)
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/pause", p.accountPause)
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/resume", p.accountResume)
 	// 账号分组标签（issue #159）：纯管理维度，落 state.json，供面板按组筛选与组内批量。
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/group", p.accountGroup)
+	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/remark", p.accountRemark)
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/checkin", p.accountCheckin)
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/balance", p.accountBalance)
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/remove", p.accountRemove)
@@ -1179,30 +1201,6 @@ func (p *Panel) accountRevive(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-// accountAlias 设置本地备注名（面板就地编辑；不写 auth 文件、不触达上游）。
-// 空字符串 = 清除；最长 32 个字符（按 rune 计，避免中文被字节长度误伤）。
-func (p *Panel) accountAlias(w http.ResponseWriter, r *http.Request) {
-	uid := r.PathValue("uid")
-	var body struct {
-		Alias string `json:"alias"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid json")
-		return
-	}
-	alias := strings.TrimSpace(body.Alias)
-	if utf8.RuneCountInString(alias) > 32 {
-		writeErr(w, http.StatusBadRequest, "alias too long (max 32 chars)")
-		return
-	}
-	if !p.cfg.Pool.SetAlias(uid, alias) {
-		writeErr(w, http.StatusNotFound, "account not found")
-		return
-	}
-	log.Printf("panel: alias uid=%s -> %q", uid, alias)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "alias": alias})
-}
-
 // accountDisable 人工禁用（不再参与选号，需面板 revive 或重登恢复）。
 func (p *Panel) accountDisable(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
@@ -1273,6 +1271,28 @@ func (p *Panel) accountGroup(w http.ResponseWriter, r *http.Request) {
 		group = st.Group
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "group": group})
+}
+
+// accountRemark 设置 / 清除账号备注（body: {"remark":"..."}，空串 = 清除）。
+// 纯管理维度：落 state.json，跨浏览器保留；与 accountGroup 同形。
+func (p *Panel) accountRemark(w http.ResponseWriter, r *http.Request) {
+	uid := r.PathValue("uid")
+	var req struct {
+		Remark string `json:"remark"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if !p.cfg.Pool.SetRemark(uid, req.Remark) {
+		writeErr(w, http.StatusNotFound, "account not found")
+		return
+	}
+	remark := ""
+	if st, ok := p.cfg.Pool.Status(uid); ok {
+		remark = st.Remark
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "remark": remark})
 }
 
 // accountCheckin 单号签到：DailyCheckin + 余额查询解冻（已签到等业务错误不阻塞余额刷新），
