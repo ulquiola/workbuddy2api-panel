@@ -112,6 +112,7 @@ type packageDetail struct {
 	CycleCapacitySize   flexFloat `json:"CycleCapacitySize"`
 	CycleCapacityRemain flexFloat `json:"CycleCapacityRemain"`
 	CycleCapacityUsed   flexFloat `json:"CycleCapacityUsed"`
+	CapacityUnit string `json:"CapacityUnit"`
 	// *Precise 是上游的小数形态；逐包构成/批次沿用整数口径（与 CN
 	// get-user-resource、历史 CreditPackages 一致），字段保留供后续精确展示。
 	CapacitySizePrecise        flexFloat `json:"CapacitySizePrecise"`
@@ -184,6 +185,11 @@ func (c *Client) globalPackageDetails(a *auth.Auth, codes []string) ([]creditAcc
 		}
 		ok++
 		for _, d := range rep.Accounts {
+			// paid/free 端点回的是该码下的包，资源点包同属 WorkBuddy&CodeBuddy，
+			// 不能只靠 summary 的码收敛（CN 同形态就混在 Accounts 里）。
+			if !isCreditUnit(d.CapacityUnit) {
+				continue
+			}
 			out = append(out, d.row())
 		}
 	}
@@ -209,5 +215,6 @@ func (d packageDetail) row() creditAccountRow {
 		CycleCapacityRemain: int64(d.CycleCapacityRemain),
 		CycleCapacityUsed:   int64(d.CycleCapacityUsed),
 		CycleCapacitySize:   int64(d.CycleCapacitySize),
+		CapacityUnit:        d.CapacityUnit,
 	}
 }

@@ -75,6 +75,7 @@ type creditAccountRow struct {
 	CycleCapacityRemain int64  `json:"CycleCapacityRemain"`
 	CycleCapacityUsed   int64  `json:"CycleCapacityUsed"`
 	CycleCapacitySize   int64  `json:"CycleCapacitySize"`
+	CapacityUnit        string `json:"CapacityUnit"`
 	ResourceID          string `json:"ResourceId"`
 }
 
@@ -158,6 +159,10 @@ func (c *Client) globalCreditSnapshot(a *auth.Auth, soon time.Duration) (CreditS
 	codes := make([]string, 0, len(sum.Packages))
 	remainByCode := make(map[string]int64, len(sum.Packages))
 	for _, p := range sum.Packages {
+		// 资源点包（CapacityUnit=point）与积分是两套余额，混进来会把「点数」当积分。
+		if !isCreditUnit(p.CapacityUnit) {
+			continue
+		}
 		r := int64(p.CycleRemainCapacity)
 		s := int64(p.CycleTotalCapacity)
 		if r < 0 {
@@ -252,6 +257,9 @@ func (c *Client) cnCreditSnapshot(a *auth.Auth, soon time.Duration) (CreditSnaps
 	grants := make([]creditGrant, 0, len(rows))
 	var remain, total int64
 	for _, row := range rows {
+		if !isCreditUnit(row.CapacityUnit) {
+			continue
+		}
 		g := creditGrantFromRow(row)
 		remain += g.Remain
 		total += g.Size
@@ -325,6 +333,9 @@ func mergeGlobalGrants(rows []creditAccountRow) []creditGrant {
 	order := make([]string, 0, len(rows))
 	best := make(map[string]creditGrant, len(rows))
 	for _, row := range rows {
+		if !isCreditUnit(row.CapacityUnit) {
+			continue
+		}
 		g := creditGrantFromRow(row)
 		key := g.ResourceID
 		if g.HasEnd {
