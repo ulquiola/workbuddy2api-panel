@@ -420,43 +420,62 @@ process.stdout.write(JSON.stringify({
 	}
 }
 
-// 错误汇总样本列：正文用截断的 sample，title 必须用未截断的 sample_full。
-// 两者曾是同一个字段，悬停看到的就是同一段残句（issue #61）。
-func TestAppJSErrorSummaryTitleUsesFullSample(t *testing.T) {
+// 错误汇总渲染（分组行 + 展开明细 + 确认按钮 + 分布条）：
+//   - 正文用截断的 sample，title 必须用未截断的 sample_full（issue #61）；
+//   - 已确认的行灰显（is-acked），确认按钮携带 key；
+//   - 展开后出账号×模型明细行；
+//   - 趋势文案：新增 / ↑ / ↓ / 持平。
+func TestAppJSErrorSummaryGroupAndDetail(t *testing.T) {
 	node, err := exec.LookPath("node")
 	if err != nil {
-		t.Skip("node not installed; error summary title test skipped")
+		t.Skip("node not installed; error summary test skipped")
 	}
 	script := `const fs = require('fs');
 const vm = require('vm');
 const src = fs.readFileSync(process.argv[2], 'utf8');
 const escStart = src.indexOf('function esc(');
 const escEnd = src.indexOf('function ago(');
-const start = src.indexOf('function renderErrorSummary');
-const end = src.indexOf('function renderRequestMetrics');
+const start = src.indexOf('let errData = null;');
+const end = src.indexOf('function renderErrTable');
 if ([escStart, escEnd, start, end].some(v => v < 0)) throw new Error('error summary region not found');
-const els = {};
-const store = { 'wb2api.errReadAt': '1700000000' };
-const ctx = { String, Math, localStorage: { getItem: k => (k in store ? store[k] : null) },
-  remarkLabel: s => s,
-  $: id => (els[id] = els[id] || { innerHTML: '', textContent: '' }) };
+const ctx = { String, Math, Set, Array, Object,
+  localStorage: { getItem: () => null },
+  api: () => Promise.resolve(null),
+  $: () => null,
+  remarkLabel: s => s };
 vm.createContext(ctx);
 vm.runInContext("'use strict';\n" + src.slice(escStart, escEnd) + src.slice(start, end) +
-  '\nthis.renderErrorSummary=renderErrorSummary; this.esc=esc;', ctx);
+  '\nthis.errGroupHTML=errGroupHTML; this.errInfoHTML=errInfoHTML; this.errTrend=errTrend;' +
+  'this.errSpark=errSpark; this.errOpen=errOpen; this.esc=esc;', ctx);
 const full = 'WARN: [upstream] chat_stream acct=a(1): upstream 400 model_blocked body={"code":11102,"msg":"model [x] not found","requestId":"req-1"}';
-const short = 'WARN: keepalive a(1): boom';
-ctx.renderErrorSummary({ scanned: 2, updated_at: '12:00:00', rows: [
-  { sev: 'warn', kind: 'k1', count: 1, sample: full.slice(0, 30), sample_full: full, last_unix: 1699999999 },
-  { sev: 'warn', kind: 'k2', count: 1, sample: short, last_unix: 1700000001 },
-]});
-const body = els.errBody.innerHTML;
+const rows = [
+  { key: 'a(1)\u001fk1\u001fm1', kind: 'k1', account: 'a(1)', model: 'm1', code: '429', count: 2,
+    prev_count: 1, first: '12-22 10:00:00', last: '12-23 15:00:00', active: true, acked: false,
+    sample: full.slice(0, 30), sample_full: full },
+  { key: 'b(2)\u001fk1\u001fm1', kind: 'k1', account: 'b(2)', model: 'm1', count: 1,
+    prev_count: 0, first: '12-23 11:00:00', last: '12-23 11:00:00', active: false, acked: true,
+    sample: 'short', sample_full: 'short' },
+];
+const g = { kind: 'k1', sev: 'bad', scope: '账号', count: 3, prev_count: 1, accounts: 2, models: 1,
+  first: '12-22 10:00:00', last: '12-23 15:00:00', active: true, unacked: 1,
+  buckets: [1, 0, 2], sample: full.slice(0, 30), sample_full: full };
+const closed = ctx.errGroupHTML(g, rows);
+ctx.errOpen.add('k1');
+const open = ctx.errGroupHTML(g, rows);
+const info = ctx.errInfoHTML({ kind: '续写救援（预告句）', sev: 'info', scope: '网关', count: 4,
+  prev_count: 0, accounts: 0, models: 0, unacked: 0, buckets: [1, 1], sample: 's', sample_full: 'full' }, rows);
 process.stdout.write(JSON.stringify({
-  fullInTitle: body.includes('title="' + ctx.esc(full) + '"'),
-  cellTruncated: body.includes('">' + ctx.esc(full.slice(0, 30)) + '</td>'),
-  fallbackTitle: body.includes('title="' + ctx.esc(short) + '"'),
-  // 已读标记之前的行灰掉，之后的行保持原样；note 里报已读条数（issue #288）
-  readDimmed: body.includes('class="is-read lv-w"') && body.split('is-read').length === 2,
-  notedReadCount: els.errNote.textContent.includes('已读 1'),
+  fullInTitle: closed.includes('title="' + ctx.esc(full) + '"'),
+  cellTruncated: closed.includes('">' + ctx.esc(full.slice(0, 30)) + '</td>'),
+  hasExpand: closed.includes('data-err-open="k1"') && closed.includes('>展开<'),
+  hasAckKey: closed.includes('data-err-ack="' + ctx.esc(rows[0].key) + '"'),
+  trendUp: closed.includes('↑ +2'),
+  spark: closed.includes('class="err-spark"') && closed.includes('height:50%'),
+  detailOnOpen: open.includes('err-detail') && open.includes('a(1)') && open.includes('b(2)'),
+  ackedDimmed: open.includes('is-acked'),
+  ackedTag: open.includes('已确认') && open.includes('data-err-unack="' + ctx.esc(rows[1].key) + '"'),
+  infoRow: info.includes('续写救援（预告句）') && info.includes('err-tag ok'),
+  trendNew: ctx.errTrend(3, 0) === '新增' && ctx.errTrend(3, 3) === '持平' && ctx.errTrend(2, 5) === '↓ −3',
 }));`
 	f, err := os.CreateTemp(t.TempDir(), "errsum-*.cjs")
 	if err != nil {
@@ -470,9 +489,9 @@ process.stdout.write(JSON.stringify({
 	if err != nil {
 		t.Fatalf("error summary title node test failed: %v\n%s", err, out)
 	}
-	const want = `{"fullInTitle":true,"cellTruncated":true,"fallbackTitle":true,"readDimmed":true,"notedReadCount":true}`
+	const want = `{"fullInTitle":true,"cellTruncated":true,"hasExpand":true,"hasAckKey":true,"trendUp":true,"spark":true,"detailOnOpen":true,"ackedDimmed":true,"ackedTag":true,"infoRow":true,"trendNew":true}`
 	if strings.TrimSpace(string(out)) != want {
-		t.Fatalf("error summary title=%s want %s", out, want)
+		t.Fatalf("error summary render=%s want %s", out, want)
 	}
 }
 
@@ -1099,41 +1118,53 @@ process.stdout.write(JSON.stringify({
 	}
 }
 
-// 精确剩余天数聚合、账号内按总余额钳制、无到期批次不进入图表。
-func TestAppJSExpirySummary(t *testing.T) {
+// 到期矩阵分桶：精确剩余天数聚合、账号内按总余额钳制、无到期批次不进入图表，
+// 已到期记 0 天；隐藏账号会同时从行合计与账号里剔除。
+func TestAppJSPkExpiryBuckets(t *testing.T) {
 	node, err := exec.LookPath("node")
 	if err != nil {
-		t.Skip("node not installed; expiry summary test skipped")
+		t.Skip("node not installed; expiry buckets test skipped")
 	}
 	script := `const fs = require('fs');
 const vm = require('vm');
 const src = fs.readFileSync(process.argv[2], 'utf8');
 const start = src.indexOf('const PK_ACCOUNT_COLORS');
-const end = src.indexOf('function renderExpiryDistribution');
-if (start < 0 || end < 0) throw new Error('expiry summary functions not found');
-const ctx = { acctName: a => String((a && (a.remark || a.nickname)) || (a && a.uid) || ''), aliasForUid: () => '',  Date, Math, Number, String, Map, Array, Object, isFinite };
+const end = src.indexOf('function pkBucketLabel');
+if (start < 0 || end < 0) throw new Error('expiry bucket functions not found');
+const ctx = { Date, Math, Number, String, Map, Array, Object, Set, isFinite, prefGet: () => '',
+  acctName: a => String(a.nickname || a.uid || '') };
 vm.createContext(ctx);
-vm.runInContext("'use strict';\n" + src.slice(start, end) + '\nthis.summarizeCreditDays = summarizeCreditDays; this.pkAccountColorMap = pkAccountColorMap;', ctx);
-const day = 86400000, now = 100000;
-const out = ctx.summarizeCreditDays([
+vm.runInContext("'use strict';\n" + src.slice(start, end) +
+  '\nthis.pkExpiryBuckets = pkExpiryBuckets; this.pkAccountColorMap = pkAccountColorMap;', ctx);
+const day = 86400000, now = 1000000000000;
+const list = [
   { uid: 'a', remain: 100, packages: [
     { name: 'soon-a', remain: 30, expires_at: now + day },
     { name: 'later', remain: 70, expires_at: now + 7 * day },
   ] },
   { uid: 'b', remain: 55, packages: [
+    { name: 'expired-b', remain: 10, expires_at: now - day },
     { name: 'soon-b', remain: 20, expires_at: now + day },
     { name: 'unknown', remain: 5, end_time: '' },
   ] },
   { uid: 'err', error: 'offline' },
-], now);
+];
+const out = ctx.pkExpiryBuckets(list, now, null);
+const hid = ctx.pkExpiryBuckets(list, now, new Set(['b']));
 process.stdout.write(JSON.stringify({
-  rows: out.rows.map(row => ({ days: row.days, credits: row.credits })),
-  accountCount: out.accountCount,
+  rows: out.rows.map(r => ({ days: r.days, credits: r.credits })),
+  total: out.total,
   unavailable: out.unavailable,
+  accounts: out.accounts.map(a => ({ uid: a.uid, total: a.total, cum: a.cumByRow })),
+  hidden: {
+    rows: hid.rows.map(r => ({ days: r.days, credits: r.credits })),
+    total: hid.total,
+    n: hid.accounts.length,
+  },
   colorA: ctx.pkAccountColorMap([{ uid: 'b' }, { uid: 'a' }]).get('a'),
   colorB: ctx.pkAccountColorMap([{ uid: 'a' }, { uid: 'b' }]).get('b'),
 }));`
-	f, err := os.CreateTemp(t.TempDir(), "expiry-*.cjs")
+	f, err := os.CreateTemp(t.TempDir(), "expiry-buckets-*.cjs")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1143,31 +1174,32 @@ process.stdout.write(JSON.stringify({
 	f.Close()
 	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
 	if err != nil {
-		t.Fatalf("expiry summary node test failed: %v\n%s", err, out)
+		t.Fatalf("expiry buckets node test failed: %v\n%s", err, out)
 	}
-	const want = `{"rows":[{"days":1,"credits":50},{"days":7,"credits":70}],"accountCount":3,"unavailable":1,"colorA":"#4f8cff","colorB":"#25b08b"}`
+	const want = `{"rows":[{"days":0,"credits":10},{"days":1,"credits":50},{"days":7,"credits":70}],"total":130,"unavailable":1,"accounts":[{"uid":"a","total":100,"cum":[0,30,100]},{"uid":"b","total":30,"cum":[10,30,30]}],"hidden":{"rows":[{"days":1,"credits":30},{"days":7,"credits":70}],"total":100,"n":1},"colorA":"#4f8cff","colorB":"#25b08b"}`
 	if strings.TrimSpace(string(out)) != want {
-		t.Fatalf("expiry summary=%s want %s", out, want)
+		t.Fatalf("expiry buckets=%s want %s", strings.TrimSpace(string(out)), want)
 	}
 }
 
-// 到期分布每行是 <details>：summary 里仍是色条 + 该日合计，展开后逐段给出
-// 账号 / 来源 / 金额 / 到期时间（issue #294：段宽接近时肉眼分不出 27 和 30）。
-func TestAppJSExpiryRowsExpandToAmounts(t *testing.T) {
+// 到期矩阵渲染：账号 × 剩余天数矩阵、0 列标「已到期」、合计/累计行、批次提示、
+// 图例筛除可恢复、域筛选只统计命中账号。旧色条 <details> 实现已整体替换。
+func TestAppJSRenderExpiryMatrix(t *testing.T) {
 	node, err := exec.LookPath("node")
 	if err != nil {
-		t.Skip("node not installed; expiry rows test skipped")
+		t.Skip("node not installed; expiry matrix test skipped")
 	}
 	script := `const fs = require('fs');
 const vm = require('vm');
 const src = fs.readFileSync(process.argv[2], 'utf8');
 const start = src.indexOf('const PK_ACCOUNT_COLORS');
-const end = src.indexOf('function pkDetailCompare');
-if (start < 0 || end < 0) throw new Error('expiry render functions not found');
-const host = { innerHTML: '' };
+const end = src.indexOf('/* 到期提醒快照');
+if (start < 0 || end < 0) throw new Error('expiry matrix functions not found');
+const hosts = { pkExpiry: { innerHTML: '', querySelectorAll: () => [] }, pkExpiryRealm: { innerHTML: '' } };
+const store = {};
 const ctx = {
-  Date, Math, Number, String, Map, Array, Object, isFinite,
-  $: () => host,
+  Date, Math, Number, String, Map, Array, Object, Set, JSON, isFinite,
+  $: id => hosts[id] || null,
   esc: s => String(s),
   fmtTok: n => String(n),
   // 本仓库把到期行的展示名换成了服务端备注名（acctName）；沙箱只切了
@@ -1175,31 +1207,50 @@ const ctx = {
   acctName: a => String(a.remark || a.nickname || a.uid || ''),
   remarkName: (uid, html) => html,
   remarkText: (uid, name) => name,
+  realmOf: s => ((s && s.realm) === 'cn' || (s && s.realm) === 'global') ? s.realm : 'other',
+  prefGet: k => store[k] || '',
+  prefSet: (k, v) => { if (v) store[k] = v; else delete store[k]; },
 };
 vm.createContext(ctx);
 vm.runInContext("'use strict';\n" + src.slice(start, end) +
-  '\nthis.renderExpiryDistribution = renderExpiryDistribution;', ctx);
-const day = 86400000, now = 100000;
-ctx.renderExpiryDistribution([
-  { uid: 'a', nickname: 'acct-a', remain: 100, packages: [
+  '\nthis.renderExpiryMatrix = renderExpiryMatrix; this.pkHiddenUids = pkHiddenUids;', ctx);
+const day = 86400000, now = 1000000000000;
+const accts = [
+  { uid: 'a', nickname: 'acct-a', realm: 'cn', remain: 100, packages: [
     { name: 'soon-a', remain: 30, expires_at: now + day },
     { name: 'later', remain: 70, expires_at: now + 7 * day },
   ] },
-  { uid: 'b', nickname: 'acct-b', remain: 55, packages: [
+  { uid: 'b', nickname: 'acct-b', realm: 'global', remain: 55, packages: [
+    { name: 'expired-b', remain: 10, expires_at: now - day },
     { name: 'soon-b', remain: 20, expires_at: now + day },
   ] },
-], now);
-const html = host.innerHTML;
+];
+ctx.renderExpiryMatrix(accts, now);
+const all = hosts.pkExpiry.innerHTML;
+ctx.pkHiddenUids.add('b');
+ctx.renderExpiryMatrix(accts, now);
+const filtered = hosts.pkExpiry.innerHTML;
+ctx.pkHiddenUids.clear();
+store.pkExpiryRealm = 'cn';
+ctx.renderExpiryMatrix(accts, now);
+const cn = hosts.pkExpiry.innerHTML;
 process.stdout.write(JSON.stringify({
-  rows: (html.match(/<details class="pk-expiry-row">/g) || []).length,
-  summaries: (html.match(/<\/summary>/g) || []).length,
-  details: (html.match(/class="pk-expiry-detail"/g) || []).length,
-  lines: (html.match(/<div><i style="background:[^"]+"><\/i><b>/g) || []).length,
-  amounts: ['<b>30</b>', '<b>20</b>', '<b>70</b>'].filter(s => html.includes(s)).length,
-  names: ['acct-a', 'acct-b'].filter(s => html.includes(s)).length,
-  totalStillThere: html.includes('<b>50</b>') && html.includes('<b>70</b>'),
+  table: (all.match(/<table class="pk-mx">/g) || []).length,
+  headers: ['<th>已到期</th>', '<th>1</th>', '<th>7</th>'].filter(s => all.includes(s)).length,
+  rows: (all.match(/<tr data-uid="/g) || []).length,
+  footRows: (all.match(/class="mx-cum"/g) || []).length,
+  totals: ['>130<', '>100<', '>30<', '>60<'].filter(s => all.includes(s)).length,
+  tip: all.includes('data-tip-list=') && all.includes('expired-b') && all.includes('soon-b'),
+  legend: (all.match(/data-lg-uid="/g) || []).length,
+  pills: ['7 天内到期', '30 天内到期', '合计积分'].filter(s => all.includes(s)).length,
+  realmBtns: hosts.pkExpiryRealm.innerHTML.includes('data-realm="all"') &&
+    hosts.pkExpiryRealm.innerHTML.includes('国内 1') &&
+    hosts.pkExpiryRealm.innerHTML.includes('国外 1'),
+  hiddenTotal: filtered.includes('>100<') && !filtered.includes('<tr data-uid="b">') &&
+    filtered.includes('显示全部（已筛 1）') && filtered.includes('data-lg-uid="b"'),
+  cnOnly: cn.includes('<tr data-uid="a">') && !cn.includes('<tr data-uid="b">') && cn.includes('>100<'),
 }));`
-	f, err := os.CreateTemp(t.TempDir(), "expiry-rows-*.cjs")
+	f, err := os.CreateTemp(t.TempDir(), "expiry-matrix-*.cjs")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1209,11 +1260,11 @@ process.stdout.write(JSON.stringify({
 	f.Close()
 	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
 	if err != nil {
-		t.Fatalf("expiry rows node test failed: %v\n%s", err, out)
+		t.Fatalf("expiry matrix node test failed: %v\n%s", err, out)
 	}
-	const want = `{"rows":2,"summaries":2,"details":2,"lines":3,"amounts":3,"names":2,"totalStillThere":true}`
+	const want = `{"table":1,"headers":3,"rows":2,"footRows":1,"totals":4,"tip":true,"legend":2,"pills":3,"realmBtns":true,"hiddenTotal":true,"cnOnly":true}`
 	if strings.TrimSpace(string(out)) != want {
-		t.Fatalf("expiry rows=%s want %s", out, want)
+		t.Fatalf("expiry matrix=%s want %s", strings.TrimSpace(string(out)), want)
 	}
 }
 
@@ -1339,6 +1390,7 @@ func TestIndexHTMLConfigInputsUnique(t *testing.T) {
 }
 
 // TestAppJSRealmCreditsSummary 首页按国内版 / 国际版分别汇总当前可用积分与 7 日内到期总量，无到期时显示「7日内到期 0」。
+// 已禁用账号不可消耗、余额刷新跳过，其冻结到期桶不计入顶部汇总（与到期提醒表同口径）；暂停号仍计入。
 func TestAppJSRealmCreditsSummary(t *testing.T) {
 	node, err := exec.LookPath("node")
 	if err != nil {
@@ -1395,6 +1447,20 @@ ctx.tile('glV', 'glM', 'glE', mixed.global);
 assert.equal(els.glV.textContent, '500');
 assert.equal(els.glE.textContent, '7日内到期 0');
 assert.equal(els.glE.className, 'rexp');
+
+// 已禁用账号（含冻结到期桶/余额/不限量标记）不进入顶部汇总；已暂停账号照常计入。
+const filtered = ctx.sum([
+  { realm: 'cn', credits: 100, credits_expiry_buckets: [{ date: '2026-12-06', remain: 10 }] },
+  { realm: 'cn', paused: true, credits: 50, credits_expiry_buckets: [{ date: '2026-12-06', remain: 5 }] },
+  { realm: 'cn', disabled: true, credits: 999, credits_total: -1, credits_expiry_buckets: [{ date: '2026-12-05', remain: 322 }] },
+], nowMs);
+assert.equal(filtered.cn.count, 2);
+assert.equal(filtered.cn.rem, 150);
+assert.equal(filtered.cn.unlimited, 0);
+assert.equal(filtered.cn.exp7, 15);
+assert.equal(filtered.cn.earliestDate, '2026-12-06');
+assert.equal(filtered.cn.earliestAmt, 15);
+assert.equal(filtered.total.exp7, 15);
 
 const empty = ctx.sum([], nowMs);
 assert.equal(ctx.fmt(empty.total, true), '0');
@@ -1774,6 +1840,7 @@ const start = src.indexOf('const CFG_MAP');
 const end = src.indexOf('/* Go 时长字段即时校验');
 if (start < 0 || end < 0 || end < start) throw new Error('collectConfig region not found');
 const mk = v => ({ type: 'text', value: v });
+const mkSel = v => ({ type: 'select-one', value: v });
 const cfgForm = { elements: {
   listen: mk(''),
   api_key: mk('secret'),
@@ -1782,6 +1849,7 @@ const cfgForm = { elements: {
   checkin_hours: mk(''),
   update_proxy: mk(''),
   update_mirror: mk(''),
+  expiring_first_days: mkSel('2'),
 }};
 const ctx = {
   Date, Number, String, Math, Map, Array, Object, isNaN, URLSearchParams, Set,
@@ -1799,6 +1867,7 @@ process.stdout.write(JSON.stringify([
   has(out.schedule, 'checkin_hours'),
   has(out.update, 'proxy'), (out.update || {}).proxy,
   has(out.update, 'mirror'), (out.update || {}).mirror,
+  typeof (out.pool || {}).expiring_first_days, (out.pool || {}).expiring_first_days,
   out.api_key
 ]));`
 	f, err := os.CreateTemp(t.TempDir(), "cfgc-*.cjs")
@@ -1813,8 +1882,8 @@ process.stdout.write(JSON.stringify([
 	if err != nil {
 		t.Fatalf("collectConfig node test failed: %v\n%s", err, out)
 	}
-	// [user_agent 已发, 其值, prompt.file 已发, 其值, listen 未发, checkin_hours 未发, update.proxy 已发, "", update.mirror 已发, "", api_key]
-	const want = `[true,"",true,"",false,false,true,"",true,"","secret"]`
+	// [user_agent 已发, 其值, prompt.file 已发, 其值, listen 未发, checkin_hours 未发, update.proxy 已发, "", update.mirror 已发, "", expiring_first_days 数值类型+值, api_key]
+	const want = `[true,"",true,"",false,false,true,"",true,"","number",2,"secret"]`
 	if strings.TrimSpace(string(out)) != want {
 		t.Fatalf("collectConfig=%s want %s", strings.TrimSpace(string(out)), want)
 	}
@@ -3164,7 +3233,7 @@ const a = { requests: 1, errors: 0, prompt_tokens: 1, completion_tokens: 1, tota
 const out = {};
 for (const dim of ['account', 'model', 'realm']) {
   const m = ctx.US_DIMS[dim];
-  const row = ctx.usRow('x', '', a, dim === 'account' ? '<td class=\"num\">cn</td>' : '', m.withPerf, '');
+  const row = ctx.usRow('x', '', a, dim === 'account' ? '<td class=\"num\">cn</td>' : '', m.withPerf, '', dim === 'model' ? '<td class=\"num\">¥1</td>' : '');
   out[dim] = { head: count(ctx.usDimHead(dim)), row: count(row), span: m.span };
 }
 process.stdout.write(JSON.stringify(out));`
@@ -3181,7 +3250,7 @@ process.stdout.write(JSON.stringify(out));`
 		t.Fatalf("usage dim column test failed: %v\n%s", err, out)
 	}
 	got := strings.TrimSpace(string(out))
-	const want = `{"account":{"head":11,"row":11,"span":11},"model":{"head":8,"row":8,"span":8},"realm":{"head":8,"row":8,"span":8}}`
+	const want = `{"account":{"head":11,"row":11,"span":11},"model":{"head":9,"row":9,"span":9},"realm":{"head":8,"row":8,"span":8}}`
 	if got != want {
 		t.Fatalf("usage dim counts=%s want %s", got, want)
 	}
@@ -3239,6 +3308,7 @@ func TestAppJSAllCalledFunctionsDefined(t *testing.T) {
 		// 标准 Web API / 常见回调参数（不是本文件定义的函数）
 		"FormData": true, "TextEncoder": true, "TextDecoder": true, "Blob": true,
 		"URLSearchParams": true, "URL": true, "matchMedia": true, "open": true,
+		"MutationObserver": true,
 		"addEventListener": true, "removeEventListener": true,
 		// Promise 构造参数 / 回调形参：在定义处以参数形式出现，不在顶层定义
 		"resolve": true, "reject": true, "callback": true,
@@ -3484,7 +3554,7 @@ const w = els.bhWindow, b = els.btnBalHist;
 if (!w) fail('桩没拿到 #bhWindow');
 if (typeof w.onchange !== 'function') fail('#bhWindow 没有绑定 onchange —— 改了窗口不会重新取数（issue #186）');
 w.value = '1'; w.onchange();
-if (!fetched.some(u => u.indexOf('/panel/api/balance_history?days=1') >= 0))
+if (!fetched.some(u => u.indexOf('api/balance_history?days=1') >= 0))
   fail('改窗口后没有按 days=1 取数，实际请求：' + JSON.stringify(fetched));
 if (!b) fail('桩没拿到 #btnBalHist');
 if (typeof b.onclick !== 'function') fail('#btnBalHist 没有绑定 onclick —— 刷新按钮是死的');

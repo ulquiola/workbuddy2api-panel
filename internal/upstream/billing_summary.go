@@ -102,9 +102,9 @@ type packageDetail struct {
 	SubProductCode      string    `json:"SubProductCode"`
 	SubProductName      string    `json:"SubProductName"`
 	DeductionEndTime    int64     `json:"DeductionEndTime"` // epoch 毫秒，真实扣费截止
+	CreateTime          int64     `json:"CreateTime"`       // epoch 毫秒，发放时刻；区分同码同到期的多批
 	ExpiredTime         string    `json:"ExpiredTime"`
 	CycleEndTime        string    `json:"CycleEndTime"`
-	CreateTime          int64     `json:"CreateTime"` // epoch 毫秒，发放时刻
 	ResourceID          string    `json:"ResourceId"` // 单次发放的唯一标识（日赠包彼此不同）
 	CapacitySize        flexFloat `json:"CapacitySize"`
 	CapacityRemain      flexFloat `json:"CapacityRemain"`

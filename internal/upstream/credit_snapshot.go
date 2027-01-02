@@ -181,29 +181,46 @@ func (c *Client) globalCreditSnapshot(a *auth.Auth, soon time.Duration) (CreditS
 
 	rows, detailOK := c.globalPackageDetails(a, codes)
 	grants := mergeGlobalGrants(rows)
-	// 每个码有多少个未来周期：只有一个时，「借用 summary 余额」不会跨周期串味，
-	// 保留给「明细自报 0 而 summary 有数」的套餐型包（历史行为）；多个时一律不借，
-	// 否则又回到把新周期余额摊到所有周期上的老问题（issue #200）。
-	futurePerCode := make(map[string]int, len(grants))
+	// 「借用 summary 余额」按**周期**（码 + 到期时刻）算，不按批次：
+	//   - 只有一个未来周期时才借，避免把新周期余额摊到所有周期（issue #200）；
+	//   - 同周期多批（日签包）只借一次，否则每个 0 剩余批各借一遍、重复计入（#471）；
+	//   - 周期数必须按 (码, end) 去重——按批次数算会把单周期多批的兜底误关掉，桶直接变空。
+	type cycleKey struct {
+		code string
+		end  int64
+	}
+	type cycleInfo struct {
+		remain int64
+		first  int   // 该周期第一条 grant 的下标（借用时只写它）
+		seen   bool
+	}
+	cycles := make(map[cycleKey]*cycleInfo, len(grants))
 	estimated := 0
-	for _, g := range grants {
+	for i, g := range grants {
 		if !g.HasEnd || !g.End.After(now) {
 			continue
 		}
-		futurePerCode[g.PackageCode]++
+		k := cycleKey{g.PackageCode, g.End.Unix()}
+		c := cycles[k]
+		if c == nil {
+			c = &cycleInfo{first: i, seen: true}
+			cycles[k] = c
+		}
+		c.remain += g.Remain
 		if g.Estimated {
 			estimated++
 		}
 	}
-	for i := range grants {
-		g := &grants[i]
-		if !g.HasEnd || !g.End.After(now) || g.Remain > 0 {
+	cyclesPerCode := make(map[string]int, len(cycles))
+	for k := range cycles {
+		cyclesPerCode[k.code]++
+	}
+	for k, c := range cycles {
+		if c.remain > 0 || cyclesPerCode[k.code] != 1 {
 			continue
 		}
-		if futurePerCode[g.PackageCode] == 1 {
-			if sr, ok := remainByCode[g.PackageCode]; ok {
-				g.Remain = sr
-			}
+		if sr, ok := remainByCode[k.code]; ok && sr > 0 {
+			grants[c.first].Remain = sr
 		}
 	}
 	if estimated > 0 && a != nil && estimatedExpiryWarnDue(a.UID, now) {
@@ -300,7 +317,9 @@ func creditGrantFromRow(r creditAccountRow) creditGrant {
 		// 上游没给 ResourceId 时用「包码 + 解析后的到期时刻」兜底：日赠包同码不同 end，
 		// 只有 end 才能把它们分开；同一批在 paid/free 两条端点重复下发时 end 相同。
 		if hasEnd {
-			rid = fmt.Sprintf("%s|%d", r.PackageCode, end.Unix())
+			// 键里必须带发放时刻（#471）：签到包每天发一批、同码且 DeductionEndTime
+			// 同为当日 23:59:59，只按 (码, end) 会把多批压成一条。
+			rid = fmt.Sprintf("%s|%d|%d", r.PackageCode, end.Unix(), r.CreateTime)
 		} else {
 			rid = fmt.Sprintf("%s|%d", r.PackageCode, r.CreateTime)
 		}

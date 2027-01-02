@@ -105,7 +105,7 @@ func normalizeModelName(obj map[string]any) {
 // 导出入口不注入 prompt_cache_key（保持既有公开语义）；生产路径由
 // client.prepareBody 调用 prepareBodyOpt 并传入 cache 参数。
 func PrepareBodyOptWithEffortsDefaultAndCaps(src []byte, sanitize bool, efforts map[string][]string, defaultEfforts map[string]string, maxOut map[string]int64) ([]byte, string) {
-	body, _, eff := prepareBodyOpt(src, sanitize, true, efforts, defaultEfforts, maxOut, "", nil, "", "", false, 0, "", "")
+	body, _, eff := prepareBodyOpt(src, sanitize, true, efforts, defaultEfforts, maxOut, "", nil, "", "", false, 0, "", "", "")
 	return body, eff
 }
 
@@ -115,7 +115,7 @@ func PrepareBodyOptWithEffortsDefaultAndCaps(src []byte, sanitize bool, efforts 
 // realm 用于 thinking.model_defaults 的 "realm:model" 精确匹配；policy 为 nil
 // 或未启用时与 …Caps 完全一致。
 func PrepareBodyOptWithEffortPolicy(src []byte, sanitize bool, efforts map[string][]string, defaultEfforts map[string]string, maxOut map[string]int64, realm string, policy *EffortPolicy) ([]byte, string) {
-	body, _, eff := prepareBodyOpt(src, sanitize, true, efforts, defaultEfforts, maxOut, realm, policy, "", "", false, 0, "", "")
+	body, _, eff := prepareBodyOpt(src, sanitize, true, efforts, defaultEfforts, maxOut, realm, policy, "", "", false, 0, "", "", "")
 	return body, eff
 }
 
@@ -126,7 +126,7 @@ func PrepareBodyOptWithEffortPolicy(src []byte, sanitize bool, efforts map[strin
 //   - requested 在 injectThinking 之前抓取，因此不含网关补的默认档——它回答
 //     「客户端到底发没发、发的哪一档」（issue #43/#18 的判别依据）；
 //   - effective 是降级后的出站档位，未携带/未知模型/未知档位 → ""。
-func prepareBodyOpt(src []byte, sanitize, brandGlobal bool, efforts map[string][]string, defaultEfforts map[string]string, maxOut map[string]int64, realm string, policy *EffortPolicy, cacheUID, cacheConversation string, injectCache bool, keepRounds int, convReqID, traceID string) ([]byte, string, string) {
+func prepareBodyOpt(src []byte, sanitize, brandGlobal bool, efforts map[string][]string, defaultEfforts map[string]string, maxOut map[string]int64, realm string, policy *EffortPolicy, cacheUID, cacheConversation string, injectCache bool, keepRounds int, convReqID, traceID, cliVersion string) ([]byte, string, string) {
 	if len(src) == 0 {
 		return src, "", ""
 	}
@@ -164,6 +164,7 @@ func prepareBodyOpt(src []byte, sanitize, brandGlobal bool, efforts map[string][
 	normalizeToolChoice(obj)
 	normalizeToolPatterns(obj)
 	normalizeRoles(obj)
+	normalizeMessageContent(obj)
 	normalizeImageURL(obj)
 	normalizeStop(obj)
 	dropReasoningContentParts(obj)
@@ -207,10 +208,10 @@ func prepareBodyOpt(src []byte, sanitize, brandGlobal bool, efforts map[string][
 	// client_priority=true 时这里只在「客户端没发档位」时补默认档。
 	policyEffort := applyEffortPolicy(obj, modelName, efforts[modelName], policy, realm)
 	// DeepSeek 思维链开关（见 thinking.go）：注入 thinking.type=enabled + 缺档补默认档。
-	// 先于 normalizeReasoningEffort 执行：补入的默认档也要走既有降级管线，
-	// 模型不支持默认档时自动落到 ≤ 默认档的最高支持档（不出站不合规档位）。
+	// 先于档位对齐执行：补入的默认档同样走 normalizeReasoningEffortWithPolicy
+	// （客户端档位在支持列表内保留；对不上时改用网关目标档）。
 	injectThinking(obj, lookupDefaultEffort(defaultEfforts, modelName))
-	effort := normalizeReasoningEffort(obj, efforts, defaultEfforts)
+	effort := normalizeReasoningEffortWithPolicy(obj, efforts, defaultEfforts, policy, realm)
 	if policyEffort != "" {
 		// 网关写入的目标档已是「解析到支持列表」的结果；降级管线不会再改它，
 		// 但 effective 以实际写入值为准（off/disabled 被改写的场景 normalize
@@ -253,6 +254,10 @@ func prepareBodyOpt(src []byte, sanitize, brandGlobal bool, efforts map[string][
 			obj["prompt_cache_key"] = key
 		}
 	}
+	// 客户端形态字段（cache_retention / reasoning_summary / extra_vars）：
+	// 放在 effort 归一与 thinking 注入之后（reasoning_summary 的判据要看最终档位），
+	// 与序列化共用同一次 map（见 payload_extras.go）。
+	injectClientExtras(obj, cliVersion, cacheConversation, convReqID)
 	// 出站双向脱敏（issue #378）：messages 里的敏感值换成占位符（回复侧再由
 	// StreamHint / Aggregate 换回原值）；未开启时零改写。
 	maskOutboundMessages(obj)
@@ -406,16 +411,27 @@ func requestedEffort(obj map[string]any) string {
 	return ""
 }
 
-// normalizeReasoningEffort 把请求档位对齐到模型支持的档位（snake/camel 双字段兼容），
-// 返回本次最终生效的档位（未携带字段/未知模型/未知档位/模型未缓存 → ""）。
-//   - 请求档位模型支持 → 原样透传
-//   - 不支持 → 取**最近**的支持档；距离相同优先模型声明的默认档，其次偏高的一档
-//   - 未知模型/未知档位/未携带字段/模型未缓存 → 一律透传
+// normalizeReasoningEffort 是 normalizeReasoningEffortWithPolicy 的无策略版本：
+// 未启用网关档位策略（policy=nil）时保持旧的「最近档」降级行为。
+func normalizeReasoningEffort(obj map[string]any, efforts map[string][]string, defaultEfforts map[string]string) string {
+	return normalizeReasoningEffortWithPolicy(obj, efforts, defaultEfforts, nil, "")
+}
+
+// normalizeReasoningEffortWithPolicy 把请求档位对齐到模型支持的档位（snake/camel 双字段兼容），
+// 返回本次最终生效的档位（未携带字段/未知模型/模型未缓存 → ""）。
+// 客户端档位优先：
+//   - 请求档位在模型支持列表内（大小写不敏感）→ 原样保留，不改写；
+//   - 对不上（不在支持列表内，含未知档位）且网关档位策略启用 → 改用网关为该模型解析出的
+//     目标档（ResolveGatewayEffort(DefaultEffortFor(realm, model), supported)；目标为 off 时
+//     改写为关闭思考），不再就近降级；
+//   - 策略未启用或解析不出目标档 → 退回旧的「最近档」逻辑：距离相同优先模型声明的默认档，
+//     其次偏高的一档；未知档位透传；
+//   - 未携带字段/模型未缓存 → 不改写。
 //
 // 为什么不一律降级：Codex 等客户端默认发 medium，而 CN 模型常见档位是 low/high/max
 // （没有 medium）——一律取「≤ 请求档的最高档」会降到 low，比**不携带该字段**时的模型
 // 默认档 high 还弱，客户端完全无感（issue #175）。
-func normalizeReasoningEffort(obj map[string]any, efforts map[string][]string, defaultEfforts map[string]string) string {
+func normalizeReasoningEffortWithPolicy(obj map[string]any, efforts map[string][]string, defaultEfforts map[string]string, policy *EffortPolicy, realm string) string {
 	if len(efforts) == 0 {
 		return ""
 	}
@@ -449,6 +465,28 @@ func normalizeReasoningEffort(obj map[string]any, efforts map[string][]string, d
 		return ""
 	}
 	reqStr = strings.TrimSpace(strings.ToLower(reqStr))
+	// 客户端档位优先：请求档位在模型支持列表内（大小写不敏感）→ 原样保留，不改写。
+	for _, s := range supported {
+		if strings.EqualFold(strings.TrimSpace(s), reqStr) {
+			return strings.TrimSpace(s)
+		}
+	}
+	// 客户端档位对不上（不在模型支持列表内）：网关档位策略启用时改用网关为该模型解析出的
+	// 目标档（model_defaults 精确键 > 裸模型键 > default_effort），不再就近降级。
+	if policy != nil && policy.Enabled {
+		if target := ResolveGatewayEffort(policy.DefaultEffortFor(realm, model), supported); target != "" {
+			if target == EffortOff {
+				disableThinking(obj)
+				log.Printf("reasoning_effort adjusted model=%s %s -> off（客户端档位不在模型支持列表，改用网关档位：关闭思考）", model, reqStr)
+				return EffortOff
+			}
+			obj[key] = target
+			log.Printf("reasoning_effort adjusted model=%s %s -> %s（客户端档位不在模型支持列表，改用网关档位；模型支持 %s）",
+				model, reqStr, target, strings.Join(supported, ","))
+			return target
+		}
+	}
+	// 策略未启用/解析不出目标档：退回旧的最近档逻辑（无策略路径行为不变）。
 	reqIdx, known := effortRank[reqStr]
 	if !known {
 		return ""
@@ -485,7 +523,7 @@ func normalizeReasoningEffort(obj map[string]any, efforts map[string][]string, d
 	}
 	if !strings.EqualFold(best, reqStr) {
 		obj[key] = best
-		log.Printf("reasoning_effort adjusted model=%s %s -> %s（模型支持 %s）",
+		log.Printf("reasoning_effort adjusted model=%s %s -> %s（策略未启用，就近对齐到模型支持档 %s）",
 			model, reqStr, best, strings.Join(supported, ","))
 	}
 	return best
@@ -519,6 +557,34 @@ func normalizeRoles(obj map[string]any) {
 		if strings.EqualFold(strings.TrimSpace(role), "developer") {
 			msg["role"] = "system"
 			log.Printf("role normalized developer->system idx=%d", i)
+		}
+	}
+}
+
+// normalizeMessageContent 把「无内容」的 messages[].content 归一为空串。
+//
+// 上游只认 content:"" 这一种「无内容」写法：JSON null、缺字段、空数组 [] 一律
+// 400 code=4001 param is invalid（生态同型缺陷 TraeWorkAssistant#299 实测矩阵），
+// 且报错看着像「模型坏了」——换号重试无效，客户端重放同一段历史永远 400。
+// 带 tool_calls 的 assistant 本可省 content（上游放行），但补 "" 同样 200，不分角色。
+// 非空数组（多模态 parts）、字符串与其他形态原样；messages 整体为空不在此兜。
+func normalizeMessageContent(obj map[string]any) {
+	msgs, ok := obj["messages"].([]any)
+	if !ok {
+		return
+	}
+	for _, rawMsg := range msgs {
+		msg, ok := rawMsg.(map[string]any)
+		if !ok {
+			continue
+		}
+		c, has := msg["content"]
+		if !has || c == nil {
+			msg["content"] = ""
+			continue
+		}
+		if parts, ok := c.([]any); ok && len(parts) == 0 {
+			msg["content"] = ""
 		}
 	}
 }
